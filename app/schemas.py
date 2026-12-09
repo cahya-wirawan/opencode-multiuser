@@ -19,6 +19,12 @@ class TokenResponse(BaseModel):
 
 class WorkspaceStartRequest(BaseModel):
     project_slug: str = Field(min_length=1, max_length=80, pattern=r"^[a-zA-Z0-9_.-]+$")
+    # None keeps the workspace's saved choice; true/false changes it.
+    ensemble: bool | None = None
+
+
+class WorkspaceEnsembleUpdate(BaseModel):
+    enabled: bool
 
 
 class WorkspaceResponse(BaseModel):
@@ -28,6 +34,8 @@ class WorkspaceResponse(BaseModel):
     url: str | None = None
     slot_id: int | None = None
     container_name: str | None = None
+    ensemble: bool = False
+    ensemble_active: bool = False
 
 
 class AdminRoleUpdate(BaseModel):

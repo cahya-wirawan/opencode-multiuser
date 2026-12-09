@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from .config import settings
 from .db import Base, SessionLocal, engine, get_db
-from .gateway import proxy_http, proxy_websocket, selected_workspace_for_request
+from .gateway import proxy_ensemble_dashboard, proxy_http, proxy_websocket, selected_workspace_for_request
 from .models import Slot, User, UserRole, Workspace, WorkspaceStatus
 from .migrations import drop_legacy_workspace_constraint, ensure_active_workspace_index, migrate_user_auth_schema
 from .portal import PORTAL_CSS, PORTAL_JS
@@ -21,7 +21,11 @@ from .ui import APP_CSS, admin_system_page_html, admin_users_page_html, dashboar
 from .runtime import (
     container_running,
     container_has_workspace_port,
+    ensemble_team_busy,
+    set_workspace_ensemble,
     start_workspace,
+    workspace_ensemble_requested,
+    workspace_runs_ensemble,
     stop_workspace,
     touch_workspace_activity,
     workspace_last_activity,
@@ -32,7 +36,7 @@ from .runtime import (
 )
 from .schemas import (
     AdminPasswordReset, AdminRoleUpdate, AdminStatusUpdate, LoginRequest, OpenCodeUpdateRequest, RegisterRequest,
-    TokenResponse, WorkspaceResponse, WorkspaceStartRequest,
+    TokenResponse, WorkspaceEnsembleUpdate, WorkspaceResponse, WorkspaceStartRequest,
 )
 from .security import current_user, hash_password, issue_token, load_user_from_token, require_admin, role_for_new_user, verify_password
 from .traefik import cleanup_legacy_workspace_routes, workspace_open_url
@@ -66,6 +70,8 @@ def _workspace_response(ws: Workspace) -> WorkspaceResponse:
         url=url,
         slot_id=ws.slot_id,
         container_name=ws.container_name,
+        ensemble=workspace_ensemble_requested(ws.user_id, ws.project_slug),
+        ensemble_active=ws.status == WorkspaceStatus.RUNNING and workspace_runs_ensemble(ws.user_id, ws.project_slug),
     )
 
 
@@ -252,6 +258,11 @@ def _reap_idle_workspaces() -> int:
             last = workspace_last_activity(ws.user_id, ws.project_slug) or ws.created_at
             if last.tzinfo is None:
                 last = last.replace(tzinfo=timezone.utc)
+            if last <= cutoff and settings.ensemble_idle_grace_minutes > 0:
+                hard_cutoff = cutoff - timedelta(minutes=settings.ensemble_idle_grace_minutes)
+                if last > hard_cutoff and ensemble_team_busy(ws.user_id, ws.project_slug):
+                    logger.info("Keeping idle workspace %s (%s): Ensemble teammates busy", ws.id, ws.project_slug)
+                    continue
             if last <= cutoff:
                 logger.info(
                     "Reclaiming idle workspace %s (%s), last activity %s",
@@ -491,6 +502,7 @@ def dashboard(
             settings.workspace_idle_timeout_minutes,
             role=user.role,
             display_name=user.display_name,
+            ensemble_available=settings.opencode_ensemble_enabled,
         )
     )
     if reason == "idle":
@@ -661,6 +673,10 @@ def list_workspaces(user: User = Depends(current_user), db: Session = Depends(ge
 
 @app.post("/workspaces/start", response_model=WorkspaceResponse)
 def start(req: WorkspaceStartRequest, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    if req.ensemble is not None:
+        if req.ensemble and not settings.opencode_ensemble_enabled:
+            raise HTTPException(status_code=400, detail="Agent teams (Ensemble) are not enabled on this platform")
+        set_workspace_ensemble(user.id, req.project_slug, req.ensemble)
     existing = db.scalar(
         select(Workspace)
         .where(Workspace.user_id == user.id, Workspace.project_slug == req.project_slug)
@@ -717,6 +733,23 @@ def start(req: WorkspaceStartRequest, user: User = Depends(current_user), db: Se
         ws.status = WorkspaceStatus.ERROR
         db.commit()
         raise HTTPException(status_code=500, detail=f"Workspace start failed: {exc}") from exc
+
+
+@app.put("/workspaces/{workspace_id}/ensemble", response_model=WorkspaceResponse)
+def update_workspace_ensemble(
+    workspace_id: str,
+    req: WorkspaceEnsembleUpdate,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    """Save the per-workspace Ensemble choice. Takes effect on the next start."""
+    ws = db.scalar(select(Workspace).where(Workspace.id == workspace_id, Workspace.user_id == user.id))
+    if not ws:
+        raise HTTPException(status_code=404, detail="Workspace not found")
+    if req.enabled and not settings.opencode_ensemble_enabled:
+        raise HTTPException(status_code=400, detail="Agent teams (Ensemble) are not enabled on this platform")
+    set_workspace_ensemble(user.id, ws.project_slug, req.enabled)
+    return _workspace_response(ws)
 
 
 @app.post("/workspaces/{workspace_id}/stop", response_model=WorkspaceResponse)
@@ -941,6 +974,24 @@ async def gateway_root(request: Request, db: Session = Depends(get_db)):
         response.delete_cookie(settings.workspace_cookie_name, path="/")
         return response
     return await proxy_http(request, user, db)
+
+
+@app.get("/_ensemble")
+async def ensemble_dashboard_root():
+    # The dashboard fetches relative URLs (api/state), so it needs the slash.
+    return RedirectResponse("/_ensemble/", status_code=307)
+
+
+@app.get("/_ensemble/{path:path}")
+async def ensemble_dashboard(
+    path: str,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    if not (settings.opencode_ensemble_enabled and settings.opencode_ensemble_dashboard):
+        raise HTTPException(status_code=404, detail="Ensemble dashboard is not enabled")
+    return await proxy_ensemble_dashboard(request, user, db, path)
 
 
 # Keep this catch-all last. The control-plane endpoints above remain local;

@@ -66,6 +66,21 @@ class Settings(BaseSettings):
     opencode_enabled_providers: str = ""
     opencode_disabled_providers: str = ""
 
+    # opencode-ensemble (agent teams). The plugin must be baked into the
+    # workspace image (build arg ENSEMBLE_VERSION). Enabling it here makes it
+    # *available*; each user switches "Agent teams" on per workspace.
+    opencode_ensemble_enabled: bool = False
+    opencode_ensemble_version: str = ""
+    opencode_ensemble_plugin_path: str = "/opt/opencode-plugins/node_modules/@hueyexe/opencode-ensemble"
+    # Expose Ensemble's (unauthenticated) dashboard through the gateway at
+    # /_ensemble/ for workspaces with agent teams. Those workspaces run on a
+    # private per-workspace network so other containers cannot reach it.
+    opencode_ensemble_dashboard: bool = True
+    workspace_dashboard_port_base: int = 42000
+    # Do not reclaim an "idle" workspace while Ensemble teammates are busy,
+    # up to this many minutes past the normal idle timeout (0 = never extend).
+    ensemble_idle_grace_minutes: int = 120
+
     @property
     def expanded_data_root(self) -> Path:
         return Path(self.data_root.replace("%h", str(Path.home()))).expanduser().resolve()
