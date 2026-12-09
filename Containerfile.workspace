@@ -20,6 +20,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && chown -R opencode:opencode /workspace /home/opencode \
  && rm -rf /var/lib/apt/lists/*
 
+# Optional server-side plugins baked into the immutable image layer.
+# Workspaces run with a read-only root and a 512 MiB tmpfs cache, which is too
+# small for OpenCode's runtime npm install of opencode-ensemble (~280 MiB of
+# deps), so the plugin is installed here and loaded from a file:// path by the
+# managed /etc/opencode/opencode.json. --omit=peer skips the terminal-only TUI
+# companion dependencies (@opentui/*, solid-js); the web UI does not need them.
+ARG ENSEMBLE_VERSION=""
+RUN if [ -n "${ENSEMBLE_VERSION}" ]; then \
+      mkdir -p /opt/opencode-plugins \
+      && cd /opt/opencode-plugins \
+      && npm_config_cache=/tmp/npm-cache npm install --no-audit --no-fund --omit=peer --legacy-peer-deps \
+           "@hueyexe/opencode-ensemble@${ENSEMBLE_VERSION}" \
+      && rm -rf /tmp/npm-cache \
+      && test -f node_modules/@hueyexe/opencode-ensemble/src/index.ts; \
+    fi
+
 USER opencode
 WORKDIR /workspace
 EXPOSE 4096

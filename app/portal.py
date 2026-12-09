@@ -83,7 +83,14 @@ PORTAL_JS = r'''
 '''.strip()
 
 
-def portal_markup(project_slug: str) -> str:
+def _ensemble_link(ensemble: bool) -> str:
+    from .config import settings
+    if ensemble and settings.opencode_ensemble_dashboard:
+        return '<a href="/_ensemble/" target="_blank" rel="noopener" data-action="ensemble">Team dashboard</a>'
+    return ""
+
+
+def portal_markup(project_slug: str, ensemble: bool = False) -> str:
     project = escape(project_slug, quote=True)
     return (
         f'<details id="oc-mu-portal" data-project="{project}">'
@@ -91,6 +98,7 @@ def portal_markup(project_slug: str) -> str:
         '<div class="ocmu-menu">'
         f'<div class="ocmu-head" title="{project}">{project}</div>'
         '<a href="/dashboard" data-action="dashboard">Dashboard</a>'
+        f'{_ensemble_link(ensemble)}'
         '<form method="post" action="/_portal/stop" data-action="stop"><button class="ocmu-item" type="submit">Stop workspace</button></form>'
         '<form method="post" action="/_portal/logout" data-action="logout"><button class="ocmu-item ocmu-danger" type="submit">Logout</button></form>'
         '<div class="ocmu-status">Running</div>'
@@ -100,10 +108,10 @@ def portal_markup(project_slug: str) -> str:
     )
 
 
-def inject_portal_widget(html: str, project_slug: str) -> str:
+def inject_portal_widget(html: str, project_slug: str, ensemble: bool = False) -> str:
     if 'id="oc-mu-portal"' in html:
         return html
-    snippet = portal_markup(project_slug)
+    snippet = portal_markup(project_slug, ensemble)
     lower = html.lower()
     index = lower.rfind('</body>')
     if index >= 0:

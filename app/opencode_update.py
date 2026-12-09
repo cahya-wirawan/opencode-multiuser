@@ -144,6 +144,8 @@ def _perform_update(version: str) -> None:
                 "build",
                 "--build-arg",
                 f"OPENCODE_VERSION={version}",
+                "--build-arg",
+                f"ENSEMBLE_VERSION={settings.opencode_ensemble_version if settings.opencode_ensemble_enabled else ''}",
                 "-t",
                 candidate,
                 "-f",

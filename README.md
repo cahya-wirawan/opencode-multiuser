@@ -377,6 +377,38 @@ provider appears in both lists, OpenCode disables it. Restart an existing
 workspace after changing the policy; the policy is applied when a workspace is
 started.
 
+### Agent teams (opencode-ensemble)
+
+[opencode-ensemble](https://github.com/hueyexe/opencode-ensemble) lets the
+agent spawn parallel teammates with a shared task board. Administrators make it
+available; each user then switches **Agent teams** on per workspace (dashboard
+checkbox, or `"ensemble": true` on `POST /workspaces/start`, or
+`PUT /workspaces/{id}/ensemble`). The choice is stored in the workspace's
+`features.json` and applied on the next start.
+
+```bash
+OPENCODE_ENSEMBLE_ENABLED=true
+OPENCODE_ENSEMBLE_VERSION=0.21.5
+OPENCODE_ENSEMBLE_DASHBOARD=true      # team dashboard at /_ensemble/
+WORKSPACE_DASHBOARD_PORT_BASE=42000   # loopback port = base + slot id
+ENSEMBLE_IDLE_GRACE_MINUTES=120       # keep busy teams alive past idle timeout
+```
+
+Rebuild the workspace image afterwards (`install.sh`, or **Admin → System →
+Build & activate**). The plugin is baked into the image because its
+dependencies (~280 MiB) do not fit the 512 MiB tmpfs cache of a read-only
+workspace, so users cannot install it themselves through `opencode.jsonc`.
+
+For an opted-in workspace the control plane loads the plugin through the
+managed `/etc/opencode/opencode.json`, allows teammates' git worktrees, and
+runs the container on its own private network
+(`<container>-net`): the Ensemble dashboard has no authentication, so no other
+workspace container may reach it. The gateway serves it at `/_ensemble/` on the
+portal host (no port in the URL), only for the owner's selected workspace, and
+the Portal widget gets a **Team dashboard** link. The idle reaper does not
+reclaim a workspace while teammates are busy, up to the grace period.
+Teammates' worktrees need `/workspace` to be a git repository.
+
 ## Authentication
 
 ### Local accounts

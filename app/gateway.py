@@ -13,7 +13,14 @@ from starlette.responses import Response, StreamingResponse
 from .config import settings
 from .models import User, Workspace, WorkspaceStatus
 from .portal import inject_portal_widget
-from .runtime import read_workspace_secret, read_workspace_stop_reason, touch_workspace_activity, workspace_host_port
+from .runtime import (
+    read_workspace_secret,
+    read_workspace_stop_reason,
+    touch_workspace_activity,
+    workspace_dashboard_port,
+    workspace_host_port,
+    workspace_runs_ensemble,
+)
 from .security import load_user_from_token
 
 _HOP_BY_HOP = {
@@ -129,6 +136,37 @@ def _backend_ws_url(ws: Workspace, websocket: WebSocket) -> str:
     return f"ws://127.0.0.1:{port}{path}" + (f"?{query}" if query else "")
 
 
+async def proxy_ensemble_dashboard(request: Request, user: User, db: Session, path: str):
+    """Read-only proxy to the selected workspace's opencode-ensemble dashboard.
+
+    The dashboard itself has no authentication; ownership is enforced here
+    through the same workspace selection as the OpenCode proxy.
+    """
+    ws = selected_workspace_for_request(request, user, db)
+    if ws.slot_id is None:
+        raise HTTPException(status_code=503, detail="Workspace has no assigned slot")
+    if not workspace_runs_ensemble(user.id, ws.project_slug):
+        raise HTTPException(status_code=404, detail="Agent teams are not enabled for this workspace")
+    if path not in ("", "api/health", "api/state") and not (
+        path.startswith("api/session/") and path.endswith("/activity")
+    ):
+        raise HTTPException(status_code=404, detail="Not found")
+    touch_workspace_activity(user.id, ws.project_slug)
+    target = f"http://127.0.0.1:{workspace_dashboard_port(ws.slot_id)}/{path}"
+    if request.url.query:
+        target += f"?{request.url.query}"
+    async with httpx.AsyncClient(follow_redirects=False, timeout=15, trust_env=False) as client:
+        try:
+            upstream = await client.get(target)
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail="Ensemble dashboard unavailable") from exc
+    headers = {
+        k: v for k, v in upstream.headers.items()
+        if k.lower() in ("content-type", "cache-control")
+    }
+    return Response(content=upstream.content, status_code=upstream.status_code, headers=headers)
+
+
 async def proxy_http(request: Request, user: User, db: Session):
     ws = selected_workspace_for_request(request, user, db)
     touch_workspace_activity(user.id, ws.project_slug)
@@ -159,7 +197,9 @@ async def proxy_http(request: Request, user: User, db: Session):
             payload = await upstream.aread()
             charset = upstream.encoding or "utf-8"
             html = payload.decode(charset, errors="replace")
-            body_bytes = inject_portal_widget(html, ws.project_slug).encode(charset, errors="replace")
+            body_bytes = inject_portal_widget(
+                html, ws.project_slug, workspace_runs_ensemble(user.id, ws.project_slug)
+            ).encode(charset, errors="replace")
         finally:
             await upstream.aclose()
             await client.aclose()

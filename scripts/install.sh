@@ -368,7 +368,14 @@ rm -rf "$TARGET/.venv"
 EFFECTIVE_OPENCODE_VERSION=$(sed -n 's/^OPENCODE_VERSION=//p' "$CFG/control-plane.env" | tail -1)
 EFFECTIVE_OPENCODE_VERSION=${EFFECTIVE_OPENCODE_VERSION:-$OPENCODE_VERSION}
 echo "Building workspace image with OpenCode $EFFECTIVE_OPENCODE_VERSION"
-podman build --build-arg "OPENCODE_VERSION=$EFFECTIVE_OPENCODE_VERSION" -t localhost/opencode-workspace:latest -f "$TARGET/Containerfile.workspace" "$TARGET"
+EFFECTIVE_ENSEMBLE_VERSION=""
+if grep -qi '^OPENCODE_ENSEMBLE_ENABLED=true' "$CFG/control-plane.env"; then
+  EFFECTIVE_ENSEMBLE_VERSION=$(sed -n 's/^OPENCODE_ENSEMBLE_VERSION=//p' "$CFG/control-plane.env" | tail -1)
+  echo "Including opencode-ensemble ${EFFECTIVE_ENSEMBLE_VERSION:-<unset>} in the workspace image"
+fi
+podman build --build-arg "OPENCODE_VERSION=$EFFECTIVE_OPENCODE_VERSION" \
+  --build-arg "ENSEMBLE_VERSION=$EFFECTIVE_ENSEMBLE_VERSION" \
+  -t localhost/opencode-workspace:latest -f "$TARGET/Containerfile.workspace" "$TARGET"
 podman pull docker.io/library/postgres:17
 podman pull docker.io/library/traefik:v3.5
 

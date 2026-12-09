@@ -63,8 +63,64 @@ def workspace_paths(user_id: str, project_slug: str) -> tuple[Path, Path, Path, 
     return workspace, data, state, config
 
 
-def managed_opencode_config_path() -> Path | None:
-    """Write the administrator provider policy as immutable OpenCode settings."""
+def ensure_workspace_network(name: str) -> None:
+    """Create a private network for one workspace container."""
+    if _run(["network", "exists", name], check=False).returncode != 0:
+        _run(["network", "create", name])
+
+
+def workspace_network_name(container_name: str) -> str:
+    return f"{container_name}-net"
+
+
+def _features_path(user_id: str, project_slug: str) -> Path:
+    return workspace_root(user_id, project_slug) / "features.json"
+
+
+def read_workspace_features(user_id: str, project_slug: str) -> dict:
+    path = _features_path(user_id, project_slug)
+    if not path.is_file() or path.is_symlink():
+        return {}
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def set_workspace_ensemble(user_id: str, project_slug: str, enabled: bool) -> None:
+    """Persist the user's per-workspace Ensemble choice (applied on next start)."""
+    features = read_workspace_features(user_id, project_slug)
+    features["ensemble"] = bool(enabled)
+    path = _features_path(user_id, project_slug)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(features, sort_keys=True) + "\n", encoding="utf-8")
+    path.chmod(0o600)
+
+
+def workspace_ensemble_requested(user_id: str, project_slug: str) -> bool:
+    """User opted in for this workspace and the administrator allows it."""
+    if not settings.opencode_ensemble_enabled:
+        return False
+    return bool(read_workspace_features(user_id, project_slug).get("ensemble", False))
+
+
+def _ensemble_runtime_marker(user_id: str, project_slug: str) -> Path:
+    return workspace_root(user_id, project_slug) / "ensemble-runtime"
+
+
+def workspace_runs_ensemble(user_id: str, project_slug: str) -> bool:
+    """Whether the current/last runtime was started with Ensemble loaded."""
+    return settings.opencode_ensemble_enabled and _ensemble_runtime_marker(user_id, project_slug).is_file()
+
+
+def managed_opencode_config_path(ensemble: bool = False) -> Path | None:
+    """Write the administrator policy as immutable OpenCode settings.
+
+    Two variants are kept under DATA_ROOT/policy: opencode.json (provider
+    policy only) and opencode-ensemble.json (policy plus the Ensemble plugin),
+    so the plugin is loaded only in workspaces whose owner opted in.
+    """
     policy: dict[str, list[str] | str] = {
         "$schema": "https://opencode.ai/config.json",
     }
@@ -72,12 +128,23 @@ def managed_opencode_config_path() -> Path | None:
         policy["enabled_providers"] = settings.enabled_provider_ids
     if settings.disabled_provider_ids:
         policy["disabled_providers"] = settings.disabled_provider_ids
+    ensemble = ensemble and settings.opencode_ensemble_enabled
+    if ensemble:
+        # OpenCode concatenates `plugin` arrays across config layers, so users
+        # keep their own plugins and cannot remove this one.
+        policy["plugin"] = [f"file://{settings.opencode_ensemble_plugin_path}"]
+        # Teammates edit files in git worktrees outside /workspace.
+        policy["permission"] = {
+            "external_directory": {
+                "/home/opencode/.local/share/opencode/worktree/**": "allow",
+            }
+        }
     if len(policy) == 1:
         return None
 
     policy_dir = settings.expanded_data_root / "policy"
     policy_dir.mkdir(parents=True, exist_ok=True)
-    path = policy_dir / "opencode.json"
+    path = policy_dir / ("opencode-ensemble.json" if ensemble else "opencode.json")
     with tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", dir=policy_dir, prefix=".opencode.", delete=False
     ) as output:
@@ -165,6 +232,60 @@ def workspace_host_port(slot_id: int) -> int:
     return settings.workspace_host_port_base + slot_id
 
 
+ENSEMBLE_DASHBOARD_CONTAINER_PORT = 4747
+
+
+def workspace_dashboard_port(slot_id: int) -> int:
+    return settings.workspace_dashboard_port_base + slot_id
+
+
+def write_ensemble_dashboard_config(config_dir: Path) -> None:
+    """Force Ensemble's dashboard bind settings, keeping any other user keys.
+
+    Ensemble has no env override for host/port; it reads
+    ~/.config/opencode/ensemble.json (the per-workspace config mount).
+    """
+    path = config_dir / "ensemble.json"
+    current: dict = {}
+    if path.is_file() and not path.is_symlink():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                current = loaded
+        except (OSError, ValueError):
+            current = {}
+    if settings.opencode_ensemble_dashboard:
+        current["dashboardHost"] = "0.0.0.0"
+        current["dashboardPort"] = ENSEMBLE_DASHBOARD_CONTAINER_PORT
+    else:
+        current["dashboardPort"] = 0
+    path.write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
+
+
+def ensemble_team_busy(user_id: str, project_slug: str) -> bool:
+    """True when the workspace's Ensemble DB shows teammates still working.
+
+    The gateway only sees browser traffic, but teammates keep working after
+    the tab is closed, so the idle reaper consults this before reclaiming.
+    """
+    if not workspace_runs_ensemble(user_id, project_slug):
+        return False
+    db_path = workspace_root(user_id, project_slug) / "opencode-config" / "ensemble.db"
+    if not db_path.is_file():
+        return False
+    import sqlite3
+    try:
+        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM team_member m JOIN team t ON t.id = m.team_id "
+                "WHERE t.status = 'active' AND (m.status = 'busy' "
+                "OR m.execution_status IN ('starting', 'running', 'completing'))"
+            ).fetchone()
+            return bool(row and row[0])
+    except sqlite3.Error:
+        return False
+
+
 
 def wait_workspace_ready(container_name: str, host_port: int, password: str) -> None:
     deadline = time.monotonic() + settings.workspace_ready_timeout_seconds
@@ -205,9 +326,9 @@ def wait_workspace_ready(container_name: str, host_port: int, password: str) -> 
 
 
 def start_workspace(user_id: str, project_slug: str, workspace_id: str, slot_id: int) -> RuntimeResult:
-    ensure_network()
     workspace, data, state, config = workspace_paths(user_id, project_slug)
-    managed_config = managed_opencode_config_path()
+    ensemble = workspace_ensemble_requested(user_id, project_slug)
+    managed_config = managed_opencode_config_path(ensemble=ensemble)
     short = workspace_id.replace("-", "")[:12]
     container_name = f"oc-{slot_id}-{short}"
     password = secrets.token_urlsafe(32)
@@ -215,13 +336,28 @@ def start_workspace(user_id: str, project_slug: str, workspace_id: str, slot_id:
 
     # Defensive cleanup in case a prior crash left the slot's name behind.
     _run(["rm", "-f", container_name], check=False)
+    _run(["network", "rm", "-f", workspace_network_name(container_name)], check=False)
     clear_workspace_stop_reason(user_id, project_slug)
     write_workspace_secret(user_id, project_slug, password)
+
+    marker = _ensemble_runtime_marker(user_id, project_slug)
+    if ensemble:
+        # Ensemble's dashboard has no authentication and must bind 0.0.0.0 to
+        # be published, so such a workspace gets a private network: no other
+        # workspace container can reach it. Only the host (via the
+        # loopback-published port, i.e. the gateway) can.
+        network = workspace_network_name(container_name)
+        ensure_workspace_network(network)
+        marker.write_text("1\n", encoding="utf-8")
+    else:
+        ensure_network()
+        network = settings.podman_network
+        marker.unlink(missing_ok=True)
 
     args = [
         "run", "-d",
         "--name", container_name,
-        "--network", settings.podman_network,
+        "--network", network,
         # The gateway is a native user service, so expose OpenCode only on
         # loopback. Nothing outside the host can connect directly to this port.
         "--publish", f"127.0.0.1:{host_port}:4096",
@@ -245,7 +381,17 @@ def start_workspace(user_id: str, project_slug: str, workspace_id: str, slot_id:
         "--env", "XDG_CONFIG_HOME=/home/opencode/.config",
         "--env", "OPENCODE_SERVER_USERNAME=opencode",
         "--env", f"OPENCODE_SERVER_PASSWORD={password}",
+        # The root FS is read-only, so npm's default ~/.npm cache fails with
+        # EROFS whenever OpenCode installs a plugin or config dependency.
+        "--env", "npm_config_cache=/home/opencode/.cache/npm",
     ]
+    if ensemble:
+        write_ensemble_dashboard_config(config)
+        if settings.opencode_ensemble_dashboard:
+            args.extend([
+                "--publish",
+                f"127.0.0.1:{workspace_dashboard_port(slot_id)}:{ENSEMBLE_DASHBOARD_CONTAINER_PORT}",
+            ])
     if managed_config is not None:
         args.extend([
             "--volume", f"{managed_config}:/etc/opencode/opencode.json:ro,Z",
@@ -261,6 +407,7 @@ def start_workspace(user_id: str, project_slug: str, workspace_id: str, slot_id:
         wait_workspace_ready(container_name, host_port, password)
     except Exception:
         _run(["rm", "-f", container_name], check=False)
+        _run(["network", "rm", "-f", workspace_network_name(container_name)], check=False)
         raise
     touch_workspace_activity(user_id, project_slug)
     return RuntimeResult(container_name=container_name, basic_password=password, host_port=host_port)
@@ -270,6 +417,8 @@ def stop_workspace(container_name: str | None) -> None:
     if not container_name:
         return
     _run(["rm", "-f", container_name], check=False)
+    # Private per-workspace network (Ensemble workspaces); no-op otherwise.
+    _run(["network", "rm", "-f", workspace_network_name(container_name)], check=False)
 
 
 def container_running(container_name: str | None) -> bool:
